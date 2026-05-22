@@ -1,6 +1,6 @@
 # SEQUENCE.md — Pocket-Lab 処理シーケンス
 
-SPEC.md v0.1.6、USECASE.md、QandA.md の解決済み事項に基づく。
+SPEC.md v0.1.7、USECASE.md、QandA.md の解決済み事項に基づく。
 
 ---
 
@@ -11,9 +11,9 @@ SPEC.md v0.1.6、USECASE.md、QandA.md の解決済み事項に基づく。
 - `SensorRepository` は Android `SensorManager` からセンサ一覧を取得し、センサイベントの登録・解除を担当する。
 - 測定開始・停止の判断と UI 状態更新は `PocketLabViewModel` が担当する。
 - MVP ではバックグラウンド測定を行わない。
-- 画面離脱、アプリのバックグラウンド移行、画面回転などの構成変更時は、測定中であればセンサリスナーを解除し、状態を `停止中` にする。
+- 画面離脱、アプリのバックグラウンド移行、画面回転などの構成変更時は、直前の測定中/停止中を問わず `stopMeasurement(clearReading = true)` を実行する。センサリスナーは解除し、状態を `停止中` にする。
 - 構成変更、画面離脱、バックグラウンド移行、プロセス復帰などのライフサイクル/復元ケースで維持・復元する対象は選択中センサ種別のみとし、測定状態、最新測定値、最終更新時刻は復元しない。
-- 測定中に選択センサが利用できなくなった場合は、ライフサイクル/復元ケースではないため、センサリスナーを解除して状態を `測定中` から `停止中` へ遷移させ、最後に取得できた有効な測定値と最終更新時刻は保持する。
+- 測定中に選択センサが利用できなくなった場合は、センサリスナーを解除して状態を `測定中` から `停止中` へ遷移させる。選択中センサ種別は維持し、最新測定値と最終更新時刻はクリアする。
 
 ---
 
@@ -166,11 +166,19 @@ sequenceDiagram
         VM->>VM: 測定状態=測定中、値表示=取得待ち
         VM->>Repo: startSensor(sensorType, SENSOR_DELAY_UI)
         Repo->>SM: registerListener(sensor, SENSOR_DELAY_UI)
-        SM-->>Repo: SensorEvent
-        Repo-->>VM: SensorReading
-        VM->>VM: latestReadingと最終更新時刻(HH:mm:ss.SSS)を更新
-        VM-->>RT: RealtimeUiState
-        RT-->>User: センサ値/単位/最終更新時刻を表示
+        alt registerListener成功
+            SM-->>Repo: SensorEvent
+            Repo-->>VM: SensorReading
+            VM->>VM: latestReadingと最終更新時刻(HH:mm:ss.SSS)を更新
+            VM-->>RT: RealtimeUiState
+            RT-->>User: センサ値/単位/最終更新時刻を表示
+        else registerListener失敗（false）
+            Repo-->>VM: SensorUnavailableError
+            VM->>Repo: stopSensor()
+            VM->>VM: 測定状態=停止中、選択中センサは維持、測定値/最終更新時刻をクリア
+            VM-->>RT: RealtimeUiState(errorMessage)
+            RT-->>User: Snackbar「センサ値を取得できませんでした。」
+        end
 
     else 選択中センサが未搭載または不整合
         VM->>VM: 測定状態=停止中
@@ -187,7 +195,13 @@ sequenceDiagram
 
 ## 6. 測定中のセンサ利用不能
 
-測定中に選択センサが利用できなくなった場合は、ライフサイクル停止ではなく取得不能イベントとして扱う。測定は即時停止し、最後に取得できた有効な測定値と最終更新時刻を画面に残す。
+測定中に選択センサが利用できなくなった場合は、取得不能イベントとして扱う。測定は即時停止し、選択中センサ種別は維持したまま、最新測定値と最終更新時刻をクリアする。自動再試行は行わず、再開には、利用可能なセンサを選択したうえでユーザーが `測定開始` をタップする必要がある。
+
+MVP での `SensorUnavailableError` 発生トリガーは以下に限定する。
+- `startMeasurement()` または測定中センサ切替時に `SensorManager.registerListener(...)` が `false` を返した場合。
+- 測定中に `SensorRepository` が対象センサの購読継続不能を検知した場合（例：センサ参照消失、登録解除済み状態への遷移）。
+- `onAccuracyChanged` の精度低下のみは利用不能扱いにしない。
+- 一定時間無更新によるタイムアウト判定は MVP では導入しない。
 
 ```mermaid
 sequenceDiagram
@@ -199,7 +213,7 @@ sequenceDiagram
     participant Repo as SensorRepository
     participant SM as SensorManager
 
-    Note over RT,Repo: 測定状態=測定中、最後の有効な測定値/最終更新時刻を表示中
+    Note over RT,Repo: 測定状態=測定中、最新測定値/最終更新時刻を表示中
     SM-->>Repo: 選択センサの利用不能を検知
     Repo-->>VM: SensorUnavailableError
     VM->>Repo: stopSensor()
@@ -207,12 +221,13 @@ sequenceDiagram
     SM-->>Repo: 解除完了
     Repo-->>VM: 停止完了
     VM->>VM: 測定状態=停止中
-    VM->>VM: 最後の有効な測定値/最終更新時刻は保持
+    VM->>VM: 選択中センサ種別は維持
+    VM->>VM: 最新測定値/最終更新時刻をクリア
     VM-->>RT: RealtimeUiState(errorMessage)
-    RT-->>User: 停止中、最後の値と最終更新時刻を表示
+    RT-->>User: 停止中、値と最終更新時刻は未表示
     RT->>Snackbar: 「センサ値を取得できませんでした。」
     Snackbar-->>User: メッセージ表示
-    Note over VM,RT: 自動再試行しない。再開にはユーザーの「測定開始」が必要。
+    Note over VM,RT: 自動再試行しない。再開には利用可能なセンサ選択後、ユーザーの「測定開始」タップが必要。
 ```
 
 ---
@@ -229,7 +244,7 @@ sequenceDiagram
     participant SM as SensorManager
 
     User->>RT: 「測定停止」をタップ
-    RT->>VM: stopMeasurement(keepLastReading = true)
+    RT->>VM: stopMeasurement(clearReading = false)
     VM->>Repo: stopSensor()
     Repo->>SM: unregisterListener()
     SM-->>Repo: 解除完了
@@ -268,11 +283,21 @@ sequenceDiagram
     RT-->>User: 「取得待ち...」を表示
     VM->>Repo: startSensor(newSensorType, SENSOR_DELAY_UI)
     Repo->>SM: registerListener(新しいセンサ, SENSOR_DELAY_UI)
-    SM-->>Repo: 新しいセンサのSensorEvent
-    Repo-->>VM: SensorReading
-    VM->>VM: 新しいセンサの値と最終更新時刻を更新
-    VM-->>RT: RealtimeUiState
-    RT-->>User: 新しいセンサ値を表示
+    alt registerListener成功
+        SM-->>Repo: 新しいセンサのSensorEvent
+        Repo-->>VM: SensorReading
+        VM->>VM: 新しいセンサの値と最終更新時刻を更新
+        VM-->>RT: RealtimeUiState
+        RT-->>User: 新しいセンサ値を表示
+    else registerListener失敗（false）
+        Repo-->>VM: SensorUnavailableError
+        VM->>Repo: stopSensor()
+        VM->>VM: 選択中センサ=newSensorTypeを維持
+        VM->>VM: 測定状態=停止中、測定値/最終更新時刻をクリア
+        VM-->>RT: RealtimeUiState(errorMessage)
+        RT-->>User: Snackbar「センサ値を取得できませんでした。」
+        Note over VM,RT: 自動再試行しない。ユーザーが再度「測定開始」を押すまで再開しない。
+    end
 ```
 
 ---
